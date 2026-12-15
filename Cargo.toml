@@ -1,0 +1,25 @@
+[package]
+name = "collage"
+version = "0.1.0"
+edition = "2021"
+description = "Photo collage editor with live preview, drag-to-swap and high-resolution export"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.32", features = ["persistence"] }
+image = "0.25"
+fast_image_resize = "5"
+png = "0.17"
+rayon = "1"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+# Decoding and resizing photos is painfully slow unoptimised; optimise dependencies even in debug.
+opt-level = 3

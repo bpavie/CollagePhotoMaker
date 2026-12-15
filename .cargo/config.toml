@@ -1,0 +1,4 @@
+# On this PC, programs may only run from C:\GBW_MyPrograms (company AppLocker policy),
+# so Cargo puts its build output there. Source code stays here.
+[build]
+target-dir = "C:/GBW_MyPrograms/rust-target"
