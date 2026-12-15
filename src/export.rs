@@ -213,6 +213,8 @@ mod tests {
     fn paper_and_print_sizes() {
         let s = ExportSettings { size: SizeChoice::Paper, dpi: 300, ..Default::default() };
         assert_eq!(s.dimensions(&project(AspectRatio::A4, Orientation::Portrait)), (2480, 3508));
+        assert_eq!(s.dimensions(&project(AspectRatio::A2, Orientation::Portrait)), (4961, 7016));
+        assert_eq!(s.dimensions(&project(AspectRatio::A1, Orientation::Landscape)), (9933, 7016));
         let s = ExportSettings { size: SizeChoice::PrintSize, print_long: 10.0, print_unit: PrintUnit::Inch, dpi: 300, ..Default::default() };
         assert_eq!(s.dimensions(&project(AspectRatio::Square, Orientation::Landscape)), (3000, 3000));
     }

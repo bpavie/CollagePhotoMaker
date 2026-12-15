@@ -27,6 +27,8 @@ pub enum AspectRatio {
     A5,
     A4,
     A3,
+    A2,
+    A1,
     UsLetter,
     UsLegal,
     UsTabloid,
@@ -34,7 +36,7 @@ pub enum AspectRatio {
 }
 
 impl AspectRatio {
-    pub const CHOICES: [AspectRatio; 11] = [
+    pub const CHOICES: [AspectRatio; 13] = [
         AspectRatio::Square,
         AspectRatio::FourThree,
         AspectRatio::ThreeTwo,
@@ -42,6 +44,8 @@ impl AspectRatio {
         AspectRatio::A5,
         AspectRatio::A4,
         AspectRatio::A3,
+        AspectRatio::A2,
+        AspectRatio::A1,
         AspectRatio::UsLetter,
         AspectRatio::UsLegal,
         AspectRatio::UsTabloid,
@@ -57,6 +61,8 @@ impl AspectRatio {
             AspectRatio::A5 => "A5 (148 × 210 mm)",
             AspectRatio::A4 => "A4 (210 × 297 mm)",
             AspectRatio::A3 => "A3 (297 × 420 mm)",
+            AspectRatio::A2 => "A2 (420 × 594 mm)",
+            AspectRatio::A1 => "A1 (594 × 841 mm)",
             AspectRatio::UsLetter => "US Letter (8.5 × 11 in)",
             AspectRatio::UsLegal => "US Legal (8.5 × 14 in)",
             AspectRatio::UsTabloid => "US Tabloid (11 × 17 in)",
@@ -73,6 +79,8 @@ impl AspectRatio {
             AspectRatio::A5 => "A5",
             AspectRatio::A4 => "A4",
             AspectRatio::A3 => "A3",
+            AspectRatio::A2 => "A2",
+            AspectRatio::A1 => "A1",
             AspectRatio::UsLetter => "US Letter",
             AspectRatio::UsLegal => "US Legal",
             AspectRatio::UsTabloid => "US Tabloid",
@@ -90,6 +98,8 @@ impl AspectRatio {
             AspectRatio::A5 => 210.0 / 148.0,
             AspectRatio::A4 => 297.0 / 210.0,
             AspectRatio::A3 => 420.0 / 297.0,
+            AspectRatio::A2 => 594.0 / 420.0,
+            AspectRatio::A1 => 841.0 / 594.0,
             AspectRatio::UsLetter => 11.0 / 8.5,
             AspectRatio::UsLegal => 14.0 / 8.5,
             AspectRatio::UsTabloid => 17.0 / 11.0,
@@ -104,6 +114,8 @@ impl AspectRatio {
             AspectRatio::A5 => Some((210.0 * MM, 148.0 * MM)),
             AspectRatio::A4 => Some((297.0 * MM, 210.0 * MM)),
             AspectRatio::A3 => Some((420.0 * MM, 297.0 * MM)),
+            AspectRatio::A2 => Some((594.0 * MM, 420.0 * MM)),
+            AspectRatio::A1 => Some((841.0 * MM, 594.0 * MM)),
             AspectRatio::UsLetter => Some((11.0, 8.5)),
             AspectRatio::UsLegal => Some((14.0, 8.5)),
             AspectRatio::UsTabloid => Some((17.0, 11.0)),
