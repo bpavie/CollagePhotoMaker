@@ -2,3 +2,8 @@
 # so Cargo puts its build output there. Source code stays here.
 [build]
 target-dir = "C:/GBW_MyPrograms/rust-target"
+
+# Link the Visual C++ runtime statically so collage.exe runs on PCs without the
+# "Microsoft Visual C++ Redistributable" installed: the .exe is all you need to share.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
