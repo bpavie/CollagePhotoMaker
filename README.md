@@ -5,6 +5,8 @@ shows a live preview, lets you rearrange photos by dragging one onto another, an
 result as a large JPEG or PNG, for screens or for print up to A1, while keeping the collage's
 aspect ratio and orientation.
 
+![The collage editor: settings on the left, live preview on the right](docs/screenshot.png)
+
 The editor is modelled on the collage editor of **[PIC](https://github.com/froggy744/PIC)**, a
 native photo gallery by the PIC contributors. Its layouts (Mosaic, Smart AI, Grid), its options
 and the way you interact with the canvas follow PIC's. See [Credits](#credits).
