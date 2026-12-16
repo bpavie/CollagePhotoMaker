@@ -12,6 +12,7 @@ use crate::geometry::{crop_rect, tile_geometry};
 use crate::model::CollageProject;
 
 pub const MIN_EDGE: u32 = 256;
+pub const DEFAULT_DPI: u32 = 300;
 pub const MAX_EDGE: u32 = 30_000;
 /// Above this many megapixels the export needs several GB of memory.
 pub const LARGE_MEGAPIXELS: f64 = 250.0;
@@ -83,7 +84,7 @@ impl Default for ExportSettings {
             megapixels: 24.0,
             print_long: 30.0,
             print_unit: PrintUnit::Cm,
-            dpi: 300,
+            dpi: DEFAULT_DPI,
             save_project: true,
         }
     }
@@ -104,6 +105,21 @@ impl ExportSettings {
             SizeChoice::LongEdge => "Custom long edge…".into(),
             SizeChoice::Megapixels => "Megapixels…".into(),
             SizeChoice::PrintSize => "Print size…".into(),
+        }
+    }
+
+    /// Whether the DPI setting decides the pixel size (paper and print sizes).
+    pub fn uses_dpi(&self) -> bool {
+        matches!(self.size, SizeChoice::Paper | SizeChoice::PrintSize)
+    }
+
+    /// DPI written into the file: the chosen DPI for paper and print sizes, otherwise the
+    /// usual print default (the pixel size was set directly).
+    pub fn file_dpi(&self) -> u32 {
+        if self.uses_dpi() {
+            self.dpi
+        } else {
+            DEFAULT_DPI
         }
     }
 
@@ -207,6 +223,17 @@ mod tests {
         s.megapixels = 24.0;
         let (w, h) = s.dimensions(&project(AspectRatio::ThreeTwo, Orientation::Landscape));
         assert_eq!((w, h), (6000, 4000));
+    }
+
+    #[test]
+    fn dpi_only_matters_for_paper_and_print_sizes() {
+        let p = project(AspectRatio::A4, Orientation::Portrait);
+        let mut s = ExportSettings { size: SizeChoice::Preset(6000), dpi: 150, ..Default::default() };
+        assert_eq!(s.dimensions(&p), (4242, 6000));
+        assert_eq!(s.file_dpi(), 300, "pixel modes write the default DPI");
+        s.size = SizeChoice::Paper;
+        assert_eq!(s.dimensions(&p), (1240, 1754));
+        assert_eq!(s.file_dpi(), 150);
     }
 
     #[test]

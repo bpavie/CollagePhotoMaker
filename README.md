@@ -84,7 +84,9 @@ Panning only has an effect where part of the photo is hidden: in Fill mode, or a
   - a custom long edge in pixels,
   - a number of megapixels,
   - a print size (long side in cm or inches) at the chosen DPI.
-- **Resolution (DPI):** written into the file, so printing software uses the right physical size.
+- **Resolution (DPI):** shown for the paper and print sizes, where it decides the pixel size
+  (pixels = size × DPI). It is written into the file so printing software uses the right physical
+  size. With the pixel-based sizes the file records 300 DPI.
 
 The dialog shows the final size in pixels and megapixels and the print size, and warns when a
 photo would be enlarged beyond its own resolution or when the image is very large.

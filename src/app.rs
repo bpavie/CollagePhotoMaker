@@ -1255,19 +1255,22 @@ impl CollageApp {
                     _ => {}
                 }
 
-                ui.label("Resolution");
-                ui.add(egui::DragValue::new(&mut s.dpi).range(72..=1200).suffix(" DPI"))
-                    .on_hover_text("Written into the file; used for paper and print sizes");
-                ui.end_row();
+                if s.uses_dpi() {
+                    ui.label("Resolution");
+                    ui.add(egui::DragValue::new(&mut s.dpi).range(72..=1200).suffix(" DPI"))
+                        .on_hover_text("Sets the pixel size from the paper or print size; also written into the file");
+                    ui.end_row();
+                }
             });
 
             let (w, h) = s.dimensions(project);
             let mp = w as f64 * h as f64 / 1e6;
-            let (cm_w, cm_h) = (w as f64 / s.dpi as f64 * 2.54, h as f64 / s.dpi as f64 * 2.54);
+            let dpi = s.file_dpi();
+            let (cm_w, cm_h) = (w as f64 / dpi as f64 * 2.54, h as f64 / dpi as f64 * 2.54);
             ui.add_space(10.0);
             ui.label(RichText::new(format!("{w} × {h} px")).size(20.0).strong());
             ui.label(
-                RichText::new(format!("{mp:.1} MP  ·  {}  ·  prints {cm_w:.1} × {cm_h:.1} cm at {} DPI", project.ratio_label(), s.dpi))
+                RichText::new(format!("{mp:.1} MP  ·  {}  ·  prints {cm_w:.1} × {cm_h:.1} cm at {dpi} DPI", project.ratio_label()))
                     .weak(),
             );
             let (upscaled, worst) = export::upscale_report(project, w, h);
@@ -1332,7 +1335,7 @@ impl CollageApp {
         std::thread::spawn(move || {
             let result = (|| {
                 let image = render::render_collage(&project, width, height, &counter)?;
-                export::save_image(&image, &path, settings.format, settings.jpeg_quality, settings.dpi)?;
+                export::save_image(&image, &path, settings.format, settings.jpeg_quality, settings.file_dpi())?;
                 if settings.save_project {
                     let mut project_path = path.clone();
                     project_path.set_extension(PROJECT_EXTENSION);
