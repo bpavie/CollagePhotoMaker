@@ -155,3 +155,8 @@ What this app adds: a Windows build that needs no installation, adding a whole f
 pan inside each tile, Replace Photo, A2 and A1 formats, export at custom pixel, megapixel, print
 or paper sizes with the DPI written into the file, upscale warnings, and saving / reopening
 projects as files.
+
+## License
+
+Released under the [MIT License](LICENSE), Copyright (c) 2026 Benjamin Pavie. The parts ported
+from PIC remain under PIC's MIT licence (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
