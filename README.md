@@ -66,6 +66,7 @@ fully inside the canvas.
 | Reset zoom and position | **Double-click** the photo. |
 | Rotate, replace or remove a photo | **Right-click** the photo → Rotate Right / Rotate Left / Reset Zoom / Position / Replace Photo… / Remove. |
 | Put a photo on top (Overlap) | **Right-click** → **Bring to Front**. |
+| Zoom the preview | The **magnifier − / slider / magnifier +** bar under the preview (bottom right), up to 600%, or **Ctrl+scroll** (zooms around the mouse). Scrollbars move around the zoomed collage; **Fit** returns to the whole collage. |
 | Undo / redo | **Ctrl+Z** / **Ctrl+Shift+Z** (or Ctrl+Y), or the Undo / Redo buttons. |
 | Restore default settings | **Reset**. |
 
@@ -144,8 +145,11 @@ Built with [egui / eframe](https://github.com/emilk/egui), [image](https://githu
 [fast_image_resize](https://github.com/Cykooz/fast_image_resize), [rayon](https://github.com/rayon-rs/rayon)
 and [rfd](https://github.com/PolyMeilex/rfd).
 
-Developer aid: setting `COLLAGE_SCREENSHOT=out.png` makes the app save a screenshot of its window
-once the photos are loaded, then exit (`COLLAGE_SCREENSHOT_EXPORT=1` opens the export dialog first).
+Developer aids: setting `COLLAGE_SCREENSHOT=out.png` makes the app save a screenshot of its window
+once the photos are loaded, then exit (`COLLAGE_SCREENSHOT_EXPORT=1` opens the export dialog first,
+`COLLAGE_SCREENSHOT_ZOOM=2` starts with the preview zoomed). `COLLAGE_TEST_PROJECT=p.collage.json
+COLLAGE_TEST_OUT=out.png cargo test --release render_project -- --ignored` exports a saved project
+at 3000 px without the window.
 
 ## Credits
 
