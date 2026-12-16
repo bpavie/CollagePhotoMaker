@@ -96,9 +96,27 @@ fn render_tile(project: &CollageProject, index: usize, cw: f32, ch: f32) -> Resu
     Ok(Tile { geom, x0: x0 as i64, y0: y0 as i64, image: Some(image) })
 }
 
-fn blend(dst: &mut [u8], src: [u8; 3], alpha: f32) {
+/// Bilinear sample at continuous pixel coordinates (pixel centres at +0.5).
+fn sample(image: &RgbaImage, fx: f32, fy: f32) -> [f32; 3] {
+    let (w, h) = (image.width() as i64, image.height() as i64);
+    let (x, y) = (fx - 0.5, fy - 0.5);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (tx, ty) = (x - x0, y - y0);
+    let px = |xi: i64, yi: i64| image.get_pixel(xi.clamp(0, w - 1) as u32, yi.clamp(0, h - 1) as u32).0;
+    let (xi, yi) = (x0 as i64, y0 as i64);
+    let (a, b, c, d) = (px(xi, yi), px(xi + 1, yi), px(xi, yi + 1), px(xi + 1, yi + 1));
+    let mut out = [0.0; 3];
+    for k in 0..3 {
+        let top = a[k] as f32 * (1.0 - tx) + b[k] as f32 * tx;
+        let bottom = c[k] as f32 * (1.0 - tx) + d[k] as f32 * tx;
+        out[k] = top * (1.0 - ty) + bottom * ty;
+    }
+    out
+}
+
+fn blend_f(dst: &mut [u8], src: [f32; 3], alpha: f32) {
     for c in 0..3 {
-        dst[c] = (dst[c] as f32 * (1.0 - alpha) + src[c] as f32 * alpha).round() as u8;
+        dst[c] = (dst[c] as f32 * (1.0 - alpha) + src[c] * alpha).round().clamp(0.0, 255.0) as u8;
     }
 }
 
@@ -106,10 +124,11 @@ fn composite(canvas: &mut RgbaImage, tile: &Tile) {
     let (width, height) = canvas.dimensions();
     let g = tile.geom;
     let frame = g.frame;
-    let xs = (frame.x.floor().max(0.0) as u32).min(width);
-    let xe = ((frame.x + frame.w).ceil().max(0.0) as u32).min(width);
-    let ys = (frame.y.floor().max(0.0) as u32).min(height);
-    let ye = ((frame.y + frame.h).ceil().max(0.0) as u32).min(height);
+    let bounds = g.paint_bounds();
+    let xs = (bounds.x.floor().max(0.0) as u32).min(width);
+    let xe = ((bounds.x + bounds.w).ceil().max(0.0) as u32).min(width);
+    let ys = (bounds.y.floor().max(0.0) as u32).min(height);
+    let ye = ((bounds.y + bounds.h).ceil().max(0.0) as u32).min(height);
     if xs >= xe || ys >= ye {
         return;
     }
@@ -125,21 +144,27 @@ fn composite(canvas: &mut RgbaImage, tile: &Tile) {
             for x in xs..xe {
                 let px = x as f32 + 0.5;
                 let pixel = &mut row[x as usize * 4..x as usize * 4 + 4];
-                if let Some(image) = &tile.image {
-                    let a = rounded_rect_coverage(g.photo, g.photo_radius, px, py);
+                if g.shadow.is_some() {
+                    let a = g.shadow_alpha(px, py);
                     if a > 0.0 {
-                        let tx = (x as i64 - tile.x0).clamp(0, image.width() as i64 - 1) as u32;
-                        let ty = (y as i64 - tile.y0).clamp(0, image.height() as i64 - 1) as u32;
-                        let s = image.get_pixel(tx, ty).0;
-                        blend(pixel, [s[0], s[1], s[2]], a);
+                        blend_f(pixel, [0.0; 3], a);
+                    }
+                }
+                let (lx, ly) = g.to_local(px, py);
+                if let Some(image) = &tile.image {
+                    let a = rounded_rect_coverage(g.photo, g.photo_radius, lx, ly);
+                    if a > 0.0 {
+                        let s = sample(image, lx - tile.x0 as f32, ly - tile.y0 as f32);
+                        blend_f(pixel, s, a);
                     }
                 }
                 if let Some(border) = g.border {
-                    let outer = rounded_rect_coverage(frame, g.radius, px, py);
-                    let inner = rounded_rect_coverage(frame.inset(border.width), (g.radius - border.width).max(0.0), px, py);
+                    let outer = rounded_rect_coverage(frame, g.radius, lx, ly);
+                    let inner = rounded_rect_coverage(frame.inset(border.width), (g.radius - border.width).max(0.0), lx, ly);
                     let ring = (outer - inner).max(0.0) * border.opacity;
                     if ring > 0.0 {
-                        blend(pixel, border.rgb, ring);
+                        let [r, gg, b] = border.rgb;
+                        blend_f(pixel, [r as f32, gg as f32, b as f32], ring);
                     }
                 }
             }
@@ -201,9 +226,41 @@ mod tests {
                 assert!((centre[c] as i32 - expected[c] as i32).abs() <= 2, "photo {i} not drawn at its tile centre");
             }
         }
+        // Overlap layout: the photo on top must show at its centre, tilted tiles included.
+        project.layout = LayoutKind::Overlap;
+        project.relayout();
+        let image = render_collage(&project, w, h, &AtomicUsize::new(0)).unwrap();
+        let top = (0..project.items.len()).max_by_key(|&i| project.items[i].z).unwrap();
+        let g = crate::geometry::tile_geometry(&project, &project.items[top], w as f32, h as f32);
+        assert!(g.angle != 0.0 && g.shadow.is_some());
+        let (cx, cy) = g.to_canvas(g.photo.x + g.photo.w / 2.0, g.photo.y + g.photo.h / 2.0);
+        let centre = image.get_pixel(cx as u32, cy as u32).0;
+        for c in 0..3 {
+            assert!((centre[c] as i32 - colours[top][c] as i32).abs() <= 3, "top photo not drawn on top");
+        }
+
         let out = dir.join("out.jpg");
         crate::export::save_image(&image, &out, crate::export::ExportFormat::Jpeg, 92, 300).unwrap();
         assert_eq!(image::image_dimensions(&out).unwrap(), (w, h));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod dev {
+    /// Developer aid: `COLLAGE_TEST_PROJECT=p.collage.json COLLAGE_TEST_OUT=out.png
+    /// cargo test --release render_project -- --ignored` exports a saved project at 3000 px.
+    #[test]
+    #[ignore]
+    fn render_project() {
+        let (Some(project), Some(out)) = (std::env::var_os("COLLAGE_TEST_PROJECT"), std::env::var_os("COLLAGE_TEST_OUT")) else { return };
+        let text = std::fs::read_to_string(project).unwrap();
+        let mut project: crate::model::CollageProject = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        if project.arrangement.is_none() {
+            project.relayout();
+        }
+        let (w, h) = crate::export::dimensions_for(project.effective_aspect_ratio(), 3000);
+        let image = super::render_collage(&project, w, h, &std::sync::atomic::AtomicUsize::new(0)).unwrap();
+        image.save(out).unwrap();
     }
 }

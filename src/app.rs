@@ -90,6 +90,7 @@ enum Command {
 }
 
 enum TileAction {
+    BringToFront,
     RotateRight,
     RotateLeft,
     ResetCrop,
@@ -106,6 +107,8 @@ pub struct CollageApp {
     messages: Vec<String>,
     next_photo_id: u64,
     drag: Option<DragState>,
+    /// Photo whose right-click menu is open.
+    menu_tile: Option<usize>,
     export_settings: ExportSettings,
     export_state: ExportState,
     last_dir: Option<PathBuf>,
@@ -131,6 +134,7 @@ impl CollageApp {
             messages: Vec::new(),
             next_photo_id: 1,
             drag: None,
+            menu_tile: None,
             export_settings,
             export_state: if std::env::var_os("COLLAGE_SCREENSHOT_EXPORT").is_some() { ExportState::Dialog } else { ExportState::Idle },
             last_dir,
@@ -521,11 +525,12 @@ impl CollageApp {
             });
         });
         let mut chosen = None;
-        ui.columns(3, |cols| {
+        ui.columns(4, |cols| {
             let tiles = [
                 (LayoutKind::Mosaic, "Mosaic", "Mosaic: varied tile sizes, no dominant photo"),
                 (LayoutKind::SmartMosaic, "Smart AI", "Smart AI: analyses the photos for the strongest focal layout"),
                 (LayoutKind::Grid, "Grid", "Grid: uniform tiles, photos crop to fill"),
+                (LayoutKind::Overlap, "Overlap", "Overlap: photos slightly overlap and tilt, with borders and shadows"),
             ];
             for (col, (kind, label, tip)) in cols.iter_mut().zip(tiles) {
                 if layout_tile(col, kind, label, p.layout == kind).on_hover_text(tip).clicked() {
@@ -535,7 +540,40 @@ impl CollageApp {
         });
         if let Some(kind) = chosen.filter(|k| *k != p.layout) {
             p.layout = kind;
+            // Overlapping photos read best as prints with a white border.
+            if kind == LayoutKind::Overlap && p.border == PhotoBorder::None {
+                p.border = PhotoBorder::White;
+                p.border_width = p.border_width.max(0.02);
+            }
             set(Effect::Relayout, None);
+        }
+        if p.layout == LayoutKind::Overlap {
+            ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(100.0);
+            egui::Grid::new("overlap-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("Overlap");
+                if ui
+                    .add(egui::Slider::new(&mut p.overlap, 0.0..=MAX_OVERLAP).step_by(0.005).show_value(false))
+                    .on_hover_text("How far photos reach over their neighbours")
+                    .changed()
+                {
+                    set(Effect::Spacing, Some("overlap"));
+                }
+                ui.end_row();
+                ui.label("Tilt");
+                if ui
+                    .add(egui::Slider::new(&mut p.tilt_degrees, 0.0..=MAX_TILT).step_by(0.5).show_value(false))
+                    .on_hover_text("Largest tilt of a photo")
+                    .changed()
+                {
+                    set(Effect::Spacing, Some("tilt"));
+                }
+                ui.end_row();
+                ui.label("Shadow");
+                if ui.checkbox(&mut p.shadow, "").on_hover_text("Soft shadow under each photo").changed() {
+                    set(Effect::Redraw, None);
+                }
+                ui.end_row();
+            });
         }
 
         // CANVAS
@@ -726,96 +764,130 @@ impl CollageApp {
         }
 
         let geoms: Vec<TileGeometry> = self.project.items.iter().map(|item| geometry::tile_geometry(&self.project, item, w, h)).collect();
-        let to_screen = |r: RectF| Rect::from_min_size(canvas.min + vec2(r.x, r.y), vec2(r.w, r.h));
+        let overlap = self.project.layout == LayoutKind::Overlap;
+        let origin = canvas.min.to_vec2();
         let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
+        let mut order: Vec<usize> = (0..self.project.items.len()).collect();
+        order.sort_by_key(|&i| self.project.items[i].z);
+        // The topmost photo under a screen point (tilt and stacking taken into account).
+        let hit_shape = |g: &TileGeometry| if overlap { g.frame } else { g.slot };
+        let hit = |p: Pos2, exclude: Option<usize>| -> Option<usize> {
+            if !canvas.contains(p) {
+                return None;
+            }
+            order.iter().rev().copied().find(|&i| {
+                let (lx, ly) = geoms[i].to_local(p.x - canvas.min.x, p.y - canvas.min.y);
+                Some(i) != exclude && hit_shape(&geoms[i]).contains(lx, ly)
+            })
+        };
+
+        let response = ui.interact(canvas, ui.id().with("collage-canvas"), Sense::click_and_drag());
+        let hovered = pointer.and_then(|p| hit(p, None));
         let mut pending: Option<(usize, TileAction)> = None;
 
-        for i in 0..self.project.items.len() {
-            let slot = to_screen(geoms[i].slot);
-            let id = ui.id().with(("tile", self.project.items[i].photo.id));
-            let response = ui.interact(slot, id, Sense::click_and_drag());
-
-            if response.drag_started() && !response.dragged_by(PointerButton::Secondary) {
+        if response.drag_started() && !response.dragged_by(PointerButton::Secondary) {
+            let start = ui.input(|i| i.pointer.press_origin()).or(pointer);
+            if let Some((start, index)) = start.and_then(|s| hit(s, None).map(|i| (s, i))) {
                 let pan = response.dragged_by(PointerButton::Middle) || ui.input(|i| i.modifiers.shift);
-                let origin = ui.input(|i| i.pointer.press_origin()).or(pointer).unwrap_or(slot.center());
                 if pan {
                     self.history.record(&self.project, None);
                 }
-                self.drag = Some(DragState { index: i, mode: if pan { DragMode::Pan } else { DragMode::Swap }, origin, target: None });
+                self.drag = Some(DragState { index, mode: if pan { DragMode::Pan } else { DragMode::Swap }, origin: start, target: None });
             }
-            if response.dragged() {
-                if let Some(drag) = self.drag.as_mut().filter(|d| d.index == i) {
-                    match drag.mode {
-                        DragMode::Swap => {
-                            drag.target = pointer.and_then(|p| {
-                                let (nx, ny) = ((p.x - canvas.min.x) / w, (p.y - canvas.min.y) / h);
-                                self.project.items.iter().enumerate().rev().find(|(j, it)| {
-                                    *j != i && nx >= it.x && nx <= it.x + it.width && ny >= it.y && ny <= it.y + it.height
-                                })
-                            }).map(|(j, _)| j);
-                        }
-                        DragMode::Pan => pan_item(&mut self.project.items[i], &geoms[i], response.drag_delta()),
+        }
+        if response.dragged() {
+            if let Some(drag) = self.drag.as_mut() {
+                match drag.mode {
+                    DragMode::Swap => drag.target = pointer.and_then(|p| hit(p, Some(drag.index))),
+                    DragMode::Pan => {
+                        let g = &geoms[drag.index];
+                        let d = response.drag_delta();
+                        let (dx, dy) = geometry::rotate_about(d.x, d.y, (0.0, 0.0), -g.angle);
+                        pan_item(&mut self.project.items[drag.index], g, vec2(dx, dy));
                     }
                 }
             }
-            if response.drag_stopped() {
-                if let Some(drag) = self.drag.take() {
-                    if let (DragMode::Swap, Some(target)) = (drag.mode, drag.target) {
-                        self.history.record(&self.project, None);
-                        self.project.swap_item_positions(drag.index, target);
-                    }
+        }
+        if response.drag_stopped() {
+            if let Some(drag) = self.drag.take() {
+                if let (DragMode::Swap, Some(target)) = (drag.mode, drag.target) {
+                    self.history.record(&self.project, None);
+                    self.project.swap_item_positions(drag.index, target);
                 }
             }
+        }
+        if let Some(i) = hovered {
             if response.double_clicked() {
                 self.history.record(&self.project, None);
                 self.project.items[i].reset_crop();
             }
-            if response.hovered() && self.drag.is_none() {
-                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if scroll != 0.0 {
-                    self.history.record(&self.project, Some("zoom"));
-                    let item = &mut self.project.items[i];
-                    item.zoom = (item.zoom * (scroll * 0.003).exp()).clamp(1.0, MAX_ZOOM);
-                }
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if self.drag.is_none() && scroll != 0.0 {
+                self.history.record(&self.project, Some("zoom"));
+                let item = &mut self.project.items[i];
+                item.zoom = (item.zoom * (scroll * 0.003).exp()).clamp(1.0, MAX_ZOOM);
             }
-            let cursor = match &self.drag {
-                Some(d) if d.mode == DragMode::Pan => CursorIcon::AllScroll,
-                Some(_) => CursorIcon::Grabbing,
-                None => CursorIcon::Grab,
-            };
-            let response = if response.hovered() || response.dragged() { response.on_hover_cursor(cursor) } else { response };
-            response.context_menu(|ui| {
-                let mut choose = |ui: &mut Ui, label: &str, action: TileAction| {
-                    if ui.button(label).clicked() {
-                        pending = Some((i, action));
-                        ui.close();
-                    }
-                };
-                choose(ui, "Rotate Right", TileAction::RotateRight);
-                choose(ui, "Rotate Left", TileAction::RotateLeft);
-                choose(ui, "Reset Zoom / Position", TileAction::ResetCrop);
-                ui.separator();
-                choose(ui, "Replace Photo…", TileAction::Replace);
-                choose(ui, "Remove", TileAction::Remove);
-            });
         }
+        if response.secondary_clicked() {
+            self.menu_tile = hovered;
+        }
+        let cursor = match &self.drag {
+            Some(d) if d.mode == DragMode::Pan => Some(CursorIcon::AllScroll),
+            Some(_) => Some(CursorIcon::Grabbing),
+            None => hovered.map(|_| CursorIcon::Grab),
+        };
+        if let Some(cursor) = cursor {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+        let menu_tile = self.menu_tile;
+        response.context_menu(|ui| {
+            let Some(i) = menu_tile else {
+                ui.close();
+                return;
+            };
+            let mut choose = |ui: &mut Ui, label: &str, action: TileAction| {
+                if ui.button(label).clicked() {
+                    pending = Some((i, action));
+                    ui.close();
+                }
+            };
+            if overlap {
+                choose(ui, "Bring to Front", TileAction::BringToFront);
+                ui.separator();
+            }
+            choose(ui, "Rotate Right", TileAction::RotateRight);
+            choose(ui, "Rotate Left", TileAction::RotateLeft);
+            choose(ui, "Reset Zoom / Position", TileAction::ResetCrop);
+            ui.separator();
+            choose(ui, "Replace Photo…", TileAction::Replace);
+            choose(ui, "Remove", TileAction::Remove);
+        });
 
-        // Draw: resting tiles, the drop-target highlight, then the dragged tile on top.
+        // Draw in stacking order, then the drop-target outline, then the dragged photo on top.
         let canvas_painter = ui.painter_at(canvas);
         let swapping = self.drag.as_ref().filter(|d| d.mode == DragMode::Swap).map(|d| d.index);
-        for (i, item) in self.project.items.iter().enumerate() {
+        for &i in &order {
             if Some(i) != swapping {
-                self.draw_tile(&canvas_painter, canvas.min.to_vec2(), &geoms[i], item, 1.0);
+                self.draw_tile(&canvas_painter, origin, &geoms[i], &self.project.items[i], 1.0);
             }
         }
         if let Some(drag) = self.drag.as_ref().filter(|d| d.mode == DragMode::Swap) {
             if let Some(target) = drag.target {
-                let r = to_screen(geoms[target].slot);
-                painter.rect_stroke(r.expand(3.0), 2.0, Stroke::new(3.0_f32, DROP_TARGET.gamma_multiply(0.45)), StrokeKind::Outside);
-                painter.rect_stroke(r, 0.0, Stroke::new(3.0_f32, DROP_TARGET), StrokeKind::Inside);
+                let g = &geoms[target];
+                let outline = |r: RectF| -> Vec<Pos2> {
+                    [(r.x, r.y), (r.x + r.w, r.y), (r.x + r.w, r.y + r.h), (r.x, r.y + r.h)]
+                        .map(|(x, y)| {
+                            let (cx, cy) = g.to_canvas(x, y);
+                            pos2(cx + origin.x, cy + origin.y)
+                        })
+                        .to_vec()
+                };
+                let r = hit_shape(g);
+                painter.add(egui::Shape::closed_line(outline(r.expand(3.0)), Stroke::new(3.0_f32, DROP_TARGET.gamma_multiply(0.45))));
+                painter.add(egui::Shape::closed_line(outline(r.inset(1.5)), Stroke::new(3.0_f32, DROP_TARGET)));
             }
             if let Some(p) = pointer {
-                let offset = canvas.min.to_vec2() + (p - drag.origin);
+                let offset = origin + (p - drag.origin);
                 self.draw_tile(&painter, offset, &geoms[drag.index], &self.project.items[drag.index], DRAG_OPACITY);
             }
         }
@@ -861,6 +933,7 @@ impl CollageApp {
             other => {
                 self.history.record(&self.project, None);
                 match other {
+                    TileAction::BringToFront => self.project.bring_to_front(index),
                     TileAction::RotateRight => self.project.rotate(index, 1),
                     TileAction::RotateLeft => self.project.rotate(index, -1),
                     TileAction::ResetCrop => self.project.items[index].reset_crop(),
@@ -872,8 +945,42 @@ impl CollageApp {
     }
 
     fn draw_tile(&self, painter: &egui::Painter, origin: egui::Vec2, g: &TileGeometry, item: &CollageItem, opacity: f32) {
-        let shift = |r: RectF| RectF { x: r.x + origin.x, y: r.y + origin.y, ..r };
-        let photo = shift(g.photo);
+        // Shapes are built in tile space, then tilted and moved onto the screen.
+        let place = |p: Pos2| {
+            let (x, y) = g.to_canvas(p.x, p.y);
+            pos2(x + origin.x, y + origin.y)
+        };
+        let centre_of = |r: RectF| pos2(r.x + r.w / 2.0, r.y + r.h / 2.0);
+
+        if let Some(s) = g.shadow {
+            let half = s.blur * 0.5;
+            let inner = rounded_polygon(g.frame.inset(half), (g.radius - half).max(0.0));
+            let outer = rounded_polygon(g.frame.expand(half), g.radius + half);
+            let color = Color32::from_black_alpha((255.0 * s.opacity * opacity).round() as u8);
+            let offset = vec2(s.dx, s.dy);
+            let mut mesh = epaint::Mesh::default();
+            mesh.colored_vertex(place(centre_of(g.frame)) + offset, color);
+            for p in &inner {
+                mesh.colored_vertex(place(*p) + offset, color);
+            }
+            let n = inner.len() as u32;
+            for k in 0..n {
+                mesh.add_triangle(0, 1 + k, 1 + (k + 1) % n);
+            }
+            let base = mesh.vertices.len() as u32;
+            for (i, o) in inner.iter().zip(&outer) {
+                mesh.colored_vertex(place(*i) + offset, color);
+                mesh.colored_vertex(place(*o) + offset, Color32::TRANSPARENT);
+            }
+            for k in 0..n {
+                let (a, b) = (base + 2 * k, base + 2 * ((k + 1) % n));
+                mesh.add_triangle(a, a + 1, b);
+                mesh.add_triangle(a + 1, b + 1, b);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        }
+
+        let photo = g.photo;
         match self.textures.get(&item.photo.id) {
             Some(texture) if photo.w > 0.5 && photo.h > 0.5 => {
                 let (sw, sh) = item.shown_size();
@@ -888,10 +995,10 @@ impl CollageApp {
                     let (u, v) = geometry::unrotate_uv((crop.x + s * crop.w) / sw, (crop.y + t * crop.h) / sh, turns);
                     pos2(u, v)
                 };
-                let centre = pos2(photo.x + photo.w / 2.0, photo.y + photo.h / 2.0);
-                mesh.vertices.push(epaint::Vertex { pos: centre, uv: uv_of(centre), color: tint });
+                let centre = centre_of(photo);
+                mesh.vertices.push(epaint::Vertex { pos: place(centre), uv: uv_of(centre), color: tint });
                 for p in &points {
-                    mesh.vertices.push(epaint::Vertex { pos: *p, uv: uv_of(*p), color: tint });
+                    mesh.vertices.push(epaint::Vertex { pos: place(*p), uv: uv_of(*p), color: tint });
                 }
                 let n = points.len() as u32;
                 for k in 0..n {
@@ -901,19 +1008,19 @@ impl CollageApp {
             }
             _ => {
                 let fill = Color32::from_gray(128).gamma_multiply(0.35 * opacity);
-                painter.add(egui::Shape::convex_polygon(rounded_polygon(photo, g.photo_radius), fill, Stroke::NONE));
+                let points = rounded_polygon(photo, g.photo_radius).into_iter().map(place).collect();
+                painter.add(egui::Shape::convex_polygon(points, fill, Stroke::NONE));
             }
         }
         if let Some(border) = g.border {
             let width = border.width.max(1.0);
-            let frame = shift(g.frame);
-            let outer = rounded_polygon(frame, g.radius);
-            let inner = rounded_polygon(frame.inset(width), (g.radius - width).max(0.0));
+            let outer = rounded_polygon(g.frame, g.radius);
+            let inner = rounded_polygon(g.frame.inset(width), (g.radius - width).max(0.0));
             let color = rgb(border.rgb).gamma_multiply(border.opacity * opacity);
             let mut mesh = epaint::Mesh::default();
             for (o, i) in outer.iter().zip(&inner) {
-                mesh.colored_vertex(*o, color);
-                mesh.colored_vertex(*i, color);
+                mesh.colored_vertex(place(*o), color);
+                mesh.colored_vertex(place(*i), color);
             }
             let n = outer.len() as u32;
             for k in 0..n {
@@ -924,7 +1031,7 @@ impl CollageApp {
             painter.add(egui::Shape::mesh(mesh));
         }
         if self.offline.contains(&item.photo.id) {
-            let at = pos2(photo.x + 14.0, photo.y + 14.0);
+            let at = place(pos2(photo.x + 14.0, photo.y + 14.0));
             painter.circle_filled(at, 10.0, Color32::from_rgb(0xe0, 0x1b, 0x24));
             painter.text(at, egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(14.0), Color32::WHITE);
         }
@@ -1284,6 +1391,7 @@ fn layout_tile(ui: &mut Ui, kind: LayoutKind, label: &str, selected: bool) -> eg
     let cells: &[(f32, f32, f32, f32)] = match kind {
         LayoutKind::Mosaic => &[(0.0, 0.0, 0.55, 1.0), (0.58, 0.0, 0.42, 0.46), (0.58, 0.54, 0.19, 0.46), (0.81, 0.54, 0.19, 0.46)],
         LayoutKind::SmartMosaic => &[(0.0, 0.0, 0.64, 0.64), (0.0, 0.7, 0.3, 0.3), (0.34, 0.7, 0.3, 0.3), (0.68, 0.0, 0.32, 1.0)],
+        LayoutKind::Overlap => &[],
         LayoutKind::Grid => &[
             (0.0, 0.0, 0.31, 0.46),
             (0.345, 0.0, 0.31, 0.46),
@@ -1294,6 +1402,18 @@ fn layout_tile(ui: &mut Ui, kind: LayoutKind, label: &str, selected: bool) -> eg
         ],
     };
     let fill = if selected { ACCENT.gamma_multiply(0.7) } else { visuals.text_color().gamma_multiply(0.35) };
+    if kind == LayoutKind::Overlap {
+        let prints = [(0.02, 0.08, 0.5, 0.6, -0.14), (0.46, 0.02, 0.5, 0.58, 0.12), (0.22, 0.38, 0.52, 0.6, -0.05)];
+        for (x, y, w, h, angle) in prints {
+            let r = Rect::from_min_size(icon.min + vec2(x * icon.width(), y * icon.height()), vec2(w * icon.width(), h * icon.height()));
+            let c = r.center();
+            let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(|p| {
+                let (px, py) = geometry::rotate_about(p.x, p.y, (c.x, c.y), angle);
+                pos2(px, py)
+            });
+            painter.add(egui::Shape::convex_polygon(corners.to_vec(), fill, Stroke::new(1.5_f32, visuals.panel_fill)));
+        }
+    }
     for (x, y, w, h) in cells {
         let r = Rect::from_min_size(icon.min + vec2(x * icon.width(), y * icon.height()), vec2(w * icon.width(), h * icon.height()));
         painter.rect_filled(r, 2.0, fill);

@@ -1,7 +1,7 @@
 //! Tile geometry shared by the on-screen preview and the export, so the exported file
 //! matches the preview at any resolution. All sizes scale with the canvas.
 
-use crate::model::{CollageItem, CollageProject, MAX_BORDER_GAP, MAX_BORDER_WIDTH, MAX_ZOOM, MIN_BORDER_WIDTH};
+use crate::model::{CollageItem, CollageProject, LayoutKind, MAX_BORDER_GAP, MAX_BORDER_WIDTH, MAX_ZOOM, MIN_BORDER_WIDTH};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RectF {
@@ -16,6 +16,24 @@ impl RectF {
         let d = d.min(self.w / 2.0).min(self.h / 2.0).max(0.0);
         RectF { x: self.x + d, y: self.y + d, w: self.w - 2.0 * d, h: self.h - 2.0 * d }
     }
+
+    pub fn expand(self, d: f32) -> RectF {
+        RectF { x: self.x - d, y: self.y - d, w: self.w + 2.0 * d, h: self.h + 2.0 * d }
+    }
+
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && py >= self.y && px <= self.x + self.w && py <= self.y + self.h
+    }
+}
+
+/// Soft drop shadow under a tile (Overlap layout).
+#[derive(Clone, Copy, Debug)]
+pub struct Shadow {
+    pub dx: f32,
+    pub dy: f32,
+    /// Width of the soft edge.
+    pub blur: f32,
+    pub opacity: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +54,54 @@ pub struct TileGeometry {
     pub photo: RectF,
     pub photo_radius: f32,
     pub border: Option<Border>,
+    /// Tilt in radians around `centre` (all rectangles above are before tilting).
+    pub angle: f32,
+    pub centre: (f32, f32),
+    pub shadow: Option<Shadow>,
+}
+
+impl TileGeometry {
+    /// Canvas point → tile space (undo the tilt).
+    pub fn to_local(&self, px: f32, py: f32) -> (f32, f32) {
+        rotate_about(px, py, self.centre, -self.angle)
+    }
+
+    /// Tile space → canvas point (apply the tilt).
+    pub fn to_canvas(&self, x: f32, y: f32) -> (f32, f32) {
+        rotate_about(x, y, self.centre, self.angle)
+    }
+
+    /// Axis-aligned canvas bounds of everything this tile paints (frame and shadow).
+    pub fn paint_bounds(&self) -> RectF {
+        let mut r = self.frame;
+        let mut extra = 0.0;
+        if let Some(s) = self.shadow {
+            extra = s.blur + s.dx.abs().max(s.dy.abs());
+        }
+        r = r.expand(extra + 1.0);
+        let corners = [(r.x, r.y), (r.x + r.w, r.y), (r.x, r.y + r.h), (r.x + r.w, r.y + r.h)];
+        let pts = corners.map(|(x, y)| self.to_canvas(x, y));
+        let (x0, x1) = pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        let (y0, y1) = pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        RectF { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+
+    /// Shadow opacity at a canvas point.
+    pub fn shadow_alpha(&self, px: f32, py: f32) -> f32 {
+        let Some(s) = self.shadow else { return 0.0 };
+        let (lx, ly) = self.to_local(px - s.dx, py - s.dy);
+        let d = rounded_rect_distance(self.frame, self.radius, lx, ly);
+        ((s.blur * 0.5 - d) / s.blur.max(1e-3)).clamp(0.0, 1.0) * s.opacity
+    }
+}
+
+pub fn rotate_about(x: f32, y: f32, (cx, cy): (f32, f32), angle: f32) -> (f32, f32) {
+    if angle == 0.0 {
+        return (x, y);
+    }
+    let (sin, cos) = angle.sin_cos();
+    let (dx, dy) = (x - cx, y - cy);
+    (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
 }
 
 /// Largest rectangle of `aspect` centred in `slot` (Fit mode).
@@ -93,7 +159,25 @@ pub fn tile_geometry(project: &CollageProject, item: &CollageItem, cw: f32, ch: 
         }
     };
     let photo = frame.inset(inset);
-    TileGeometry { slot, frame, radius, photo, photo_radius: (radius - inset).max(0.0), border }
+    let overlap = project.layout == LayoutKind::Overlap;
+    let angle = if overlap { item.tilt.to_radians() } else { 0.0 };
+    let shadow = (overlap && project.shadow).then(|| Shadow {
+        dx: short * 0.002,
+        dy: short * 0.006,
+        blur: short * 0.022,
+        opacity: 0.45,
+    });
+    TileGeometry {
+        slot,
+        frame,
+        radius,
+        photo,
+        photo_radius: (radius - inset).max(0.0),
+        border,
+        angle,
+        centre: (slot.x + slot.w / 2.0, slot.y + slot.h / 2.0),
+        shadow,
+    }
 }
 
 /// Part of the (rotated) source image shown in a `dst_w` × `dst_h` area: cover-crop, then
@@ -107,18 +191,22 @@ pub fn crop_rect(src_w: f32, src_h: f32, dst_w: f32, dst_h: f32, zoom: f32, pan_
     RectF { x, y, w, h }
 }
 
-/// Anti-aliased coverage (0..1) of pixel centre (px, py) by a rounded rectangle.
-pub fn rounded_rect_coverage(r: RectF, radius: f32, px: f32, py: f32) -> f32 {
+/// Signed distance from (px, py) to a rounded rectangle (negative inside).
+pub fn rounded_rect_distance(r: RectF, radius: f32, px: f32, py: f32) -> f32 {
     if r.w <= 0.0 || r.h <= 0.0 {
-        return 0.0;
+        return f32::MAX;
     }
     let (hw, hh) = (r.w * 0.5, r.h * 0.5);
     let radius = radius.clamp(0.0, hw.min(hh));
     let qx = (px - (r.x + hw)).abs() - hw + radius;
     let qy = (py - (r.y + hh)).abs() - hh + radius;
     let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    let distance = outside + qx.max(qy).min(0.0) - radius;
-    (0.5 - distance).clamp(0.0, 1.0)
+    outside + qx.max(qy).min(0.0) - radius
+}
+
+/// Anti-aliased coverage (0..1) of pixel centre (px, py) by a rounded rectangle.
+pub fn rounded_rect_coverage(r: RectF, radius: f32, px: f32, py: f32) -> f32 {
+    (0.5 - rounded_rect_distance(r, radius, px, py)).clamp(0.0, 1.0)
 }
 
 /// Map a point given in normalised coordinates of the rotated photo back to the
@@ -159,6 +247,14 @@ mod tests {
         assert!((r.w - 100.0).abs() < 1e-3 && (r.x - 100.0).abs() < 1e-3);
         assert_eq!(rounded_rect_coverage(r, 50.0, 102.0, 2.0), 0.0);
         assert_eq!(rounded_rect_coverage(r, 50.0, 150.0, 50.0), 1.0);
+    }
+
+    #[test]
+    fn tilt_round_trips() {
+        let (x, y) = rotate_about(10.0, 0.0, (0.0, 0.0), std::f32::consts::FRAC_PI_2);
+        assert!(x.abs() < 1e-4 && (y - 10.0).abs() < 1e-4);
+        let (bx, by) = rotate_about(x, y, (0.0, 0.0), -std::f32::consts::FRAC_PI_2);
+        assert!((bx - 10.0).abs() < 1e-4 && by.abs() < 1e-4);
     }
 
     #[test]

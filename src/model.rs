@@ -16,6 +16,10 @@ pub const MAX_SPACING: f32 = 0.08;
 pub const DEFAULT_SPACING: f32 = 0.018;
 pub const MAX_CORNER_RADIUS: f32 = 0.5;
 pub const MAX_ZOOM: f32 = 8.0;
+pub const MAX_OVERLAP: f32 = 0.3;
+pub const DEFAULT_OVERLAP: f32 = 0.12;
+pub const MAX_TILT: f32 = 15.0;
+pub const DEFAULT_TILT: f32 = 6.0;
 pub const PROJECT_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +184,8 @@ pub enum LayoutKind {
     Mosaic,
     SmartMosaic,
     Grid,
+    /// Photos slightly enlarged so they overlap, each tilted a little, with shadows.
+    Overlap,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -217,11 +223,14 @@ pub struct CollageItem {
     pub pan_x: f32,
     #[serde(default)]
     pub pan_y: f32,
+    /// Free tilt in degrees (Overlap layout only; set by the layout).
+    #[serde(default)]
+    pub tilt: f32,
 }
 
 impl CollageItem {
     pub fn new(photo: CollagePhoto) -> Self {
-        Self { photo, x: 0.0, y: 0.0, width: 1.0, height: 1.0, rotation: 0.0, z: 0, zoom: 1.0, pan_x: 0.0, pan_y: 0.0 }
+        Self { photo, x: 0.0, y: 0.0, width: 1.0, height: 1.0, rotation: 0.0, z: 0, zoom: 1.0, pan_x: 0.0, pan_y: 0.0, tilt: 0.0 }
     }
 
     pub fn quarter_turns(&self) -> u32 {
@@ -261,6 +270,15 @@ fn custom_w() -> u32 {
 fn custom_h() -> u32 {
     9
 }
+fn default_overlap() -> f32 {
+    DEFAULT_OVERLAP
+}
+fn default_tilt() -> f32 {
+    DEFAULT_TILT
+}
+fn yes() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CollageProject {
@@ -282,6 +300,15 @@ pub struct CollageProject {
     /// "Fit" (true): whole photo visible. "Fill" (false): photo covers its tile.
     pub keep_photo_aspect: bool,
     pub spacing: f32,
+    /// Overlap layout: how much photos grow over their neighbours (fraction of their size).
+    #[serde(default = "default_overlap")]
+    pub overlap: f32,
+    /// Overlap layout: largest tilt in degrees.
+    #[serde(default = "default_tilt")]
+    pub tilt_degrees: f32,
+    /// Overlap layout: soft drop shadow under each photo.
+    #[serde(default = "yes")]
+    pub shadow: bool,
     pub seed: u64,
     pub items: Vec<CollageItem>,
     #[serde(default)]
@@ -305,6 +332,9 @@ impl Default for CollageProject {
             layout: LayoutKind::SmartMosaic,
             keep_photo_aspect: true,
             spacing: DEFAULT_SPACING,
+            overlap: DEFAULT_OVERLAP,
+            tilt_degrees: DEFAULT_TILT,
+            shadow: true,
             seed: 1,
             items: Vec::new(),
             arrangement: None,
@@ -420,6 +450,21 @@ impl CollageProject {
         }
     }
 
+    /// Overlap layout: put a photo above all others (the stacking stays with its place).
+    pub fn bring_to_front(&mut self, index: usize) {
+        if index >= self.items.len() {
+            return;
+        }
+        let top = self.items.iter().map(|i| i.z).max().unwrap_or(0) + 1;
+        match self.arrangement.take() {
+            Some(mut arrangement) => {
+                arrangement.set_stacking(index, top);
+                layout::place(self, arrangement);
+            }
+            None => self.items[index].z = top,
+        }
+    }
+
     pub fn remove(&mut self, index: usize) {
         if index < self.items.len() {
             self.items.remove(index);
@@ -439,6 +484,9 @@ impl CollageProject {
         self.border_opacity = defaults.border_opacity;
         self.corner_radius = defaults.corner_radius;
         self.spacing = defaults.spacing;
+        self.overlap = defaults.overlap;
+        self.tilt_degrees = defaults.tilt_degrees;
+        self.shadow = defaults.shadow;
         self.keep_photo_aspect = defaults.keep_photo_aspect;
         for item in &mut self.items {
             item.rotation = 0.0;

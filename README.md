@@ -31,8 +31,14 @@ EXIF orientation.
 | **Mosaic** | Varied tile sizes with no dominant photo. |
 | **Smart AI** | Searches many arrangements and keeps the most balanced one, giving busier, more colourful photos more room. |
 | **Grid** | Uniform tiles; photos are cropped to fill them. |
+| **Overlap** | Photos laid out like prints on a table: each slightly overlaps its neighbours, is tilted a little, and casts a soft shadow. Selecting it turns on a white border if there was none. |
 
 **Shuffle** reorders the photos and builds a new arrangement.
+
+With **Overlap** selected, three more controls appear: **Overlap** (how far photos reach over
+their neighbours), **Tilt** (the largest tilt, up to 15°) and **Shadow**. Changing them keeps the
+composition; Shuffle gives a new one. The whole arrangement is scaled so every tilted photo stays
+fully inside the canvas.
 
 ### Canvas
 
@@ -59,6 +65,7 @@ EXIF orientation.
 | Move (pan) a photo inside its tile | **Shift + left-drag**, or drag with the **middle button** (mouse wheel). |
 | Reset zoom and position | **Double-click** the photo. |
 | Rotate, replace or remove a photo | **Right-click** the photo → Rotate Right / Rotate Left / Reset Zoom / Position / Replace Photo… / Remove. |
+| Put a photo on top (Overlap) | **Right-click** → **Bring to Front**. |
 | Undo / redo | **Ctrl+Z** / **Ctrl+Shift+Z** (or Ctrl+Y), or the Undo / Redo buttons. |
 | Restore default settings | **Reset**. |
 
@@ -151,7 +158,8 @@ base: the grid and guillotine-tree arrangements, the Mosaic splitter, the Smart 
 scoring, the canvas choice, and the visual-interest score. PIC's licence text is reproduced in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-What this app adds: a Windows build that needs no installation, adding a whole folder, zoom and
+What this app adds: a Windows build that needs no installation, the Overlap layout (tilted,
+overlapping photos with shadows), adding a whole folder, zoom and
 pan inside each tile, Replace Photo, A2 and A1 formats, export at custom pixel, megapixel, print
 or paper sizes with the DPI written into the file, upscale warnings, and saving / reopening
 projects as files.

@@ -85,11 +85,36 @@ pub enum Node {
     Split { first: usize, second: usize, vertical: bool, fraction: f32 },
 }
 
+/// Per-place randomness of the Overlap layout. It belongs to the place, not the photo,
+/// so swapping two photos keeps the composition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Jitter {
+    /// Offset of the centre, -0.5..0.5, scaled by the overlap and the tile size.
+    pub dx: f32,
+    pub dy: f32,
+    /// Tilt, -1..1, scaled by the maximum tilt.
+    pub tilt: f32,
+    /// Stacking order (higher is on top).
+    pub z: usize,
+}
+
+/// Values that turn an arrangement into rectangles.
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    pub ratio: f32,
+    pub spacing: f32,
+    pub overlap: f32,
+    pub tilt_degrees: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Arrangement {
     /// Cells in reading order; `slots[cell]` is the item index shown there.
     Grid { slots: Vec<usize> },
     Tree { nodes: Vec<Node>, gaps: Gaps },
+    /// A base layout whose tiles are enlarged, shifted and tilted so they overlap.
+    /// `jitter[i]` is the place currently holding item `i`.
+    Overlap { base: Box<Arrangement>, jitter: Vec<Jitter> },
 }
 
 impl Arrangement {
@@ -101,6 +126,16 @@ impl Arrangement {
         match self {
             Arrangement::Grid { slots } => slots.len(),
             Arrangement::Tree { nodes, .. } => nodes.iter().filter(|n| matches!(n, Node::Photo(_))).count(),
+            Arrangement::Overlap { base, .. } => base.photo_count(),
+        }
+    }
+
+    /// Overlap layout: stacking order of the place holding `item`.
+    pub fn set_stacking(&mut self, item: usize, z: usize) {
+        if let Arrangement::Overlap { jitter, .. } = self {
+            if let Some(j) = jitter.get_mut(item) {
+                j.z = z;
+            }
         }
     }
 
@@ -122,11 +157,18 @@ impl Arrangement {
                     }
                 }
             }
+            Arrangement::Overlap { base, jitter } => {
+                base.swap(a, b);
+                if a < jitter.len() && b < jitter.len() {
+                    jitter.swap(a, b);
+                }
+            }
         }
     }
 
-    /// Write each item's normalised rectangle.
-    pub fn place(&self, items: &mut [CollageItem], ratio: f32, spacing: f32) {
+    /// Write each item's normalised rectangle (and tilt and stacking order).
+    pub fn place(&self, items: &mut [CollageItem], placement: Placement) {
+        let Placement { ratio, spacing, .. } = placement;
         match self {
             Arrangement::Grid { slots } => {
                 let count = slots.len().max(1);
@@ -143,6 +185,7 @@ impl Arrangement {
                     item.width = width;
                     item.height = height;
                     item.z = cell;
+                    item.tilt = 0.0;
                 }
             }
             Arrangement::Tree { nodes, gaps } => {
@@ -164,7 +207,29 @@ impl Arrangement {
                         }
                     }
                     item.z = i;
+                    item.tilt = 0.0;
                 }
+            }
+            Arrangement::Overlap { base, jitter } => {
+                base.place(items, placement);
+                let overlap = placement.overlap.clamp(0.0, 1.0);
+                let grow = 1.0 + overlap;
+                for (i, item) in items.iter_mut().enumerate() {
+                    let j = jitter.get(i).copied().unwrap_or_default();
+                    let cx = item.x + item.width * (0.5 + j.dx * overlap);
+                    let cy = item.y + item.height * (0.5 + j.dy * overlap);
+                    let w = (item.width * grow).min(1.0);
+                    let h = (item.height * grow).min(1.0);
+                    let cx = cx.clamp(w / 2.0, 1.0 - w / 2.0);
+                    let cy = cy.clamp(h / 2.0, 1.0 - h / 2.0);
+                    item.x = cx - w / 2.0;
+                    item.y = cy - h / 2.0;
+                    item.width = w;
+                    item.height = h;
+                    item.tilt = j.tilt * placement.tilt_degrees;
+                    item.z = j.z;
+                }
+                fit_tilted_inside(items, ratio, spacing);
             }
         }
     }
@@ -193,4 +258,37 @@ pub fn tree_rects(nodes: &[Node], gaps: Gaps, count: usize, ratio: f32, spacing:
         }
     }
     result
+}
+
+/// Shrink and centre tilted tiles so their rotated corners stay inside the canvas, with a
+/// margin of `spacing` (physical units, so the margin is even on all sides).
+fn fit_tilted_inside(items: &mut [CollageItem], ratio: f32, spacing: f32) {
+    if items.is_empty() {
+        return;
+    }
+    let ratio = ratio.max(0.01);
+    let margin = spacing.clamp(0.0, 0.08);
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for item in items.iter() {
+        let (sin, cos) = item.tilt.to_radians().sin_cos();
+        let (hw, hh) = (item.width * ratio / 2.0, item.height / 2.0);
+        let ex = hw * cos.abs() + hh * sin.abs();
+        let ey = hw * sin.abs() + hh * cos.abs();
+        let (cx, cy) = ((item.x + item.width / 2.0) * ratio, item.y + item.height / 2.0);
+        x0 = x0.min(cx - ex);
+        x1 = x1.max(cx + ex);
+        y0 = y0.min(cy - ey);
+        y1 = y1.max(cy + ey);
+    }
+    let scale = ((ratio - 2.0 * margin) / (x1 - x0).max(1e-6)).min((1.0 - 2.0 * margin) / (y1 - y0).max(1e-6)).min(1.0);
+    let (bx, by) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    for item in items.iter_mut() {
+        let cx = (item.x + item.width / 2.0) * ratio;
+        let cy = item.y + item.height / 2.0;
+        let (ncx, ncy) = (ratio / 2.0 + (cx - bx) * scale, 0.5 + (cy - by) * scale);
+        item.width *= scale;
+        item.height *= scale;
+        item.x = ncx / ratio - item.width / 2.0;
+        item.y = ncy - item.height / 2.0;
+    }
 }

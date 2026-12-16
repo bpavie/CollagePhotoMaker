@@ -1,8 +1,9 @@
 //! Layout dispatch and the "Mosaic" (Fill) recursive splitter. Port of PIC's
 //! `collage/layout.rs` (MIT licence).
 
-use crate::arrangement::{split, Arrangement, Gaps, Node, Rect};
+use crate::arrangement::{split, Arrangement, Gaps, Jitter, Node, Placement, Rect};
 use crate::model::{CollageItem, CollageProject, LayoutKind};
+use crate::rng::{mixed_seed, next_unit, random_index};
 use crate::smart_mosaic;
 
 /// Solve a new arrangement for the current photos and options.
@@ -16,6 +17,7 @@ pub fn apply(project: &mut CollageProject) {
         LayoutKind::Mosaic if project.keep_photo_aspect => smart_mosaic::fit_mosaic_arrangement(project),
         LayoutKind::Mosaic => mosaic(project),
         LayoutKind::SmartMosaic => smart_mosaic::arrangement(project),
+        LayoutKind::Overlap => overlap(project),
     };
     place(project, arrangement);
 }
@@ -32,9 +34,38 @@ pub fn apply_spacing(project: &mut CollageProject) {
 }
 
 pub fn place(project: &mut CollageProject, arrangement: Arrangement) {
-    let ratio = project.effective_aspect_ratio();
-    arrangement.place(&mut project.items, ratio, project.spacing);
+    let placement = Placement {
+        ratio: project.effective_aspect_ratio(),
+        spacing: project.spacing,
+        overlap: project.overlap,
+        tilt_degrees: project.tilt_degrees,
+    };
+    arrangement.place(&mut project.items, placement);
     project.arrangement = Some(arrangement);
+}
+
+/// Overlap: a Smart AI composition whose places get a random offset, tilt and stacking
+/// order. Overlap, tilt and spacing only re-place it, so sliders keep the composition.
+fn overlap(project: &CollageProject) -> Arrangement {
+    let base = smart_mosaic::arrangement(project);
+    let n = project.items.len();
+    let mut state = mixed_seed(project.seed, 0x0ae1_1a9e);
+    let mut stacking: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        let j = random_index(&mut state, i + 1);
+        stacking.swap(i, j);
+    }
+    let jitter = (0..n)
+        .map(|i| {
+            let dx = next_unit(&mut state) - 0.5;
+            let dy = next_unit(&mut state) - 0.5;
+            // Every photo visibly tilted, in either direction.
+            let sign = if next_unit(&mut state) < 0.5 { -1.0 } else { 1.0 };
+            let tilt = sign * (0.3 + 0.7 * next_unit(&mut state));
+            Jitter { dx, dy, tilt, z: stacking[i] }
+        })
+        .collect();
+    Arrangement::Overlap { base: Box::new(base), jitter }
 }
 
 fn mosaic(project: &CollageProject) -> Arrangement {
@@ -178,6 +209,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overlap_layout_overlaps_tilts_and_stays_on_the_canvas() {
+        for count in [1, 2, 5, 9, 16] {
+            let mut p = project(count, LayoutKind::Overlap, true);
+            p.relayout();
+            let ratio = p.effective_aspect_ratio();
+            for item in &p.items {
+                // Every rotated corner lies inside the canvas.
+                let (sin, cos) = item.tilt.to_radians().sin_cos();
+                let (cx, cy) = ((item.x + item.width / 2.0) * ratio, item.y + item.height / 2.0);
+                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                    let (dx, dy) = (sx * item.width * ratio / 2.0, sy * item.height / 2.0);
+                    let (x, y) = (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+                    assert!(x >= -1e-3 && x <= ratio + 1e-3 && y >= -1e-3 && y <= 1.0 + 1e-3, "corner outside the canvas");
+                }
+                assert!(item.tilt.abs() <= p.tilt_degrees + 1e-4 && item.tilt.abs() >= 0.3 * p.tilt_degrees - 1e-4);
+            }
+            let mut z: Vec<usize> = p.items.iter().map(|i| i.z).collect();
+            z.sort();
+            assert_eq!(z, (0..count).collect::<Vec<_>>(), "stacking is a permutation");
+            if count >= 2 {
+                let overlapping = (0..count).any(|i| {
+                    (0..i).any(|j| {
+                        let (a, b) = (&p.items[i], &p.items[j]);
+                        (a.x + a.width).min(b.x + b.width) > a.x.max(b.x) + 1e-3
+                            && (a.y + a.height).min(b.y + b.height) > a.y.max(b.y) + 1e-3
+                    })
+                });
+                assert!(overlapping, "photos should overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_swap_and_bring_to_front_keep_places() {
+        let mut p = project(5, LayoutKind::Overlap, true);
+        p.relayout();
+        let (z3, tilt3) = (p.items[3].z, p.items[3].tilt);
+        p.swap_item_positions(0, 3);
+        assert_eq!((p.items[0].z, p.items[0].tilt), (z3, tilt3), "place keeps its tilt and stacking");
+        p.bring_to_front(2);
+        assert!(p.items.iter().all(|i| i.z <= p.items[2].z));
+        p.overlap = 0.2;
+        p.relayout_spacing();
+        assert!(p.items.iter().all(|i| i.z <= p.items[2].z), "front stays after re-placing");
+    }
+
+    #[test]
+    fn other_layouts_are_not_tilted() {
+        let mut p = project(5, LayoutKind::Overlap, true);
+        p.relayout();
+        p.layout = LayoutKind::Grid;
+        p.relayout();
+        assert!(p.items.iter().all(|i| i.tilt == 0.0));
     }
 
     #[test]
