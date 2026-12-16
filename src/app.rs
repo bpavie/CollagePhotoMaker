@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use eframe::egui::{
     self, epaint, pos2, vec2, Align, Color32, CursorIcon, Key, Layout, Modifiers, PointerButton, Pos2, Rect, RichText,
-    Sense, Stroke, StrokeKind, Ui,
+    Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use rayon::prelude::*;
 
@@ -27,6 +27,9 @@ const DRAG_OPACITY: f32 = 0.62;
 const SETTINGS_KEY: &str = "collage-export-choice";
 const LAST_DIR_KEY: &str = "collage-last-dir";
 const PROJECT_EXTENSION: &str = "collage.json";
+const MAX_VIEW_ZOOM: f32 = 6.0;
+/// Space around the canvas in the preview.
+const VIEW_MARGIN: f32 = 24.0;
 
 enum Purpose {
     Add,
@@ -109,6 +112,11 @@ pub struct CollageApp {
     drag: Option<DragState>,
     /// Photo whose right-click menu is open.
     menu_tile: Option<usize>,
+    /// Preview zoom (1 = fit to the window) and the scroll position of the zoomed view.
+    view_zoom: f32,
+    view_offset: Vec2,
+    view_size: Vec2,
+    pending_view_offset: Option<Vec2>,
     export_settings: ExportSettings,
     export_state: ExportState,
     last_dir: Option<PathBuf>,
@@ -135,6 +143,11 @@ impl CollageApp {
             next_photo_id: 1,
             drag: None,
             menu_tile: None,
+            // Developer aid for screenshots: COLLAGE_SCREENSHOT_ZOOM=2.5 starts zoomed in.
+            view_zoom: std::env::var("COLLAGE_SCREENSHOT_ZOOM").ok().and_then(|z| z.parse().ok()).unwrap_or(1.0f32).clamp(1.0, MAX_VIEW_ZOOM),
+            view_offset: Vec2::ZERO,
+            view_size: Vec2::ZERO,
+            pending_view_offset: None,
             export_settings,
             export_state: if std::env::var_os("COLLAGE_SCREENSHOT_EXPORT").is_some() { ExportState::Dialog } else { ExportState::Idle },
             last_dir,
@@ -728,28 +741,98 @@ impl CollageApp {
 
     // ----------------------------------------------------------------- canvas
 
+    /// The preview area: a zoomable, scrollable view of the canvas with the zoom bar below.
     fn canvas_ui(&mut self, ui: &mut Ui) {
-        let full = ui.available_rect_before_wrap();
-        let area = full.shrink(24.0);
-        let area = Rect::from_min_max(area.min, pos2(area.max.x, area.max.y - 18.0));
+        egui::TopBottomPanel::bottom("view-bar").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 6))).show_inside(ui, |ui| {
+            self.view_bar(ui);
+        });
+
+        let viewport = ui.available_rect_before_wrap();
+        // Ctrl+scroll (or a pinch) zooms the view around the pointer.
+        let pinch = ui.input(|i| i.zoom_delta());
+        if pinch != 1.0 {
+            if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| viewport.contains(*p)) {
+                self.set_view_zoom(self.view_zoom * pinch, Some(p - viewport.min));
+            }
+        }
+
+        let area = viewport.shrink(VIEW_MARGIN);
         let ratio = self.project.effective_aspect_ratio();
-        let (w, h) = if area.width() / area.height().max(1.0) > ratio {
+        let (fw, fh) = if area.width() / area.height().max(1.0) > ratio {
             (area.height() * ratio, area.height())
         } else {
             (area.width(), area.width() / ratio)
         };
-        let canvas = Rect::from_center_size(area.center(), vec2(w.max(1.0), h.max(1.0)));
-        let painter = ui.painter_at(full);
+        let size = vec2((fw * self.view_zoom).max(1.0), (fh * self.view_zoom).max(1.0));
+        // Solid scrollbars, always shown when the zoomed collage is larger than the window.
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let mut scroll = egui::ScrollArea::both()
+            .id_salt("canvas-view")
+            .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR);
+        if let Some(offset) = self.pending_view_offset.take() {
+            scroll = scroll.scroll_offset(offset);
+        }
+        let output = scroll.show(ui, |ui| {
+            let available = ui.available_size();
+            let content = vec2((size.x + 2.0 * VIEW_MARGIN).max(available.x), (size.y + 2.0 * VIEW_MARGIN).max(available.y));
+            let (rect, _) = ui.allocate_exact_size(content, Sense::hover());
+            self.canvas_contents(ui, Rect::from_center_size(rect.center(), size));
+        });
+        self.view_offset = output.state.offset;
+        self.view_size = output.inner_rect.size();
+    }
+
+    /// Zoom the view, keeping the content point under `anchor` (viewport coordinates, the
+    /// centre if `None`) where it is.
+    fn set_view_zoom(&mut self, zoom: f32, anchor: Option<Vec2>) {
+        let zoom = zoom.clamp(1.0, MAX_VIEW_ZOOM);
+        if (zoom - self.view_zoom).abs() < 1e-4 {
+            return;
+        }
+        let anchor = anchor.unwrap_or(self.view_size / 2.0);
+        let k = zoom / self.view_zoom;
+        let point = self.view_offset + anchor - Vec2::splat(VIEW_MARGIN);
+        let offset = point * k + Vec2::splat(VIEW_MARGIN) - anchor;
+        self.pending_view_offset = Some(offset.max(Vec2::ZERO));
+        self.view_zoom = zoom;
+    }
+
+    fn view_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{}  ·  {} photos", self.project.ratio_label(), self.project.items.len()))
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut zoom = self.view_zoom;
+                ui.add_sized([42.0, 18.0], egui::Label::new(RichText::new(format!("{:.0}%", zoom * 100.0)).small()));
+                if magnifier_button(ui, true).on_hover_text("Zoom in (Ctrl+scroll)").clicked() {
+                    zoom *= 1.25;
+                }
+                ui.spacing_mut().slider_width = 160.0;
+                ui.add(egui::Slider::new(&mut zoom, 1.0..=MAX_VIEW_ZOOM).logarithmic(true).show_value(false))
+                    .on_hover_text("Zoom the preview");
+                if magnifier_button(ui, false).on_hover_text("Zoom out (Ctrl+scroll)").clicked() {
+                    zoom /= 1.25;
+                }
+                if ui.add_enabled(self.view_zoom > 1.0, egui::Button::new(RichText::new("Fit").small())).on_hover_text("Fit the whole collage in the window").clicked() {
+                    zoom = 1.0;
+                }
+                if zoom != self.view_zoom {
+                    self.set_view_zoom(zoom, None);
+                }
+            });
+        });
+    }
+
+    fn canvas_contents(&mut self, ui: &mut Ui, canvas: Rect) {
+        let (w, h) = (canvas.width(), canvas.height());
+        let painter = ui.painter().clone();
         let background = rgb(self.project.background.rgb());
         painter.rect_filled(canvas, 0.0, background);
         painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, ui.visuals().text_color().gamma_multiply(0.28)), StrokeKind::Outside);
-        painter.text(
-            pos2(canvas.center().x, canvas.max.y + 12.0),
-            egui::Align2::CENTER_CENTER,
-            format!("{}  ·  {} photos", self.project.ratio_label(), self.project.items.len()),
-            egui::FontId::proportional(12.0),
-            ui.visuals().weak_text_color(),
-        );
 
         let files_hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
         if self.project.items.is_empty() {
@@ -1425,6 +1508,28 @@ fn layout_tile(ui: &mut Ui, kind: LayoutKind, label: &str, selected: bool) -> eg
         egui::FontId::proportional(11.0),
         visuals.text_color(),
     );
+    response
+}
+
+/// Magnifier icon button with a "+" (zoom in) or "−" (zoom out).
+fn magnifier_button(ui: &mut Ui, plus: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    let painter = ui.painter();
+    let visuals = ui.style().interact(&response);
+    if response.hovered() {
+        painter.rect_filled(rect, 4.0, visuals.bg_fill);
+    }
+    let color = visuals.fg_stroke.color;
+    let stroke = Stroke::new(1.6_f32, color);
+    let centre = rect.center() + vec2(-2.0, -2.0);
+    let radius = 6.0;
+    painter.circle_stroke(centre, radius, stroke);
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    painter.line_segment([centre + vec2(d, d) * radius, centre + vec2(d, d) * (radius + 5.0)], Stroke::new(2.2_f32, color));
+    painter.line_segment([centre - vec2(3.0, 0.0), centre + vec2(3.0, 0.0)], stroke);
+    if plus {
+        painter.line_segment([centre - vec2(0.0, 3.0), centre + vec2(0.0, 3.0)], stroke);
+    }
     response
 }
 
